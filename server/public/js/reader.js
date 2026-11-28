@@ -267,20 +267,46 @@ async function renderPdfPage(pageNum) {
   else if (pageNum === 1) updatePageIndicator();
 }
 
+// Each PDF text item is usually a whole line (sometimes more), so treating an
+// item as the smallest draggable unit meant a highlight drag could only ever
+// grab the entire line. Instead, each item becomes a "line" container placed
+// at the same spot as before, holding one small <span> per word. The browser
+// lays those words out side by side on its own (normal inline flow), so each
+// word's own getBoundingClientRect() is exact — giving a highlight drag a
+// real start and end point inside the line instead of snapping to its edges.
 function renderTextLayer(textContent, viewport, textLayer) {
   textContent.items.forEach((item) => {
     const tx = pdfjsLib.Util.transform(
       pdfjsLib.Util.transform(viewport.transform, item.transform),
       [1, 0, 0, -1, 0, 0]
     );
-    const span = document.createElement('span');
-    span.textContent = item.str;
     const fontSize = Math.hypot(tx[2], tx[3]);
-    span.style.left = tx[4] + 'px';
-    span.style.top = (tx[5] - fontSize) + 'px';
-    span.style.fontSize = fontSize + 'px';
-    span.style.fontFamily = 'sans-serif';
-    textLayer.appendChild(span);
+
+    const line = document.createElement('div');
+    line.className = 'text-line';
+    line.style.position = 'absolute';
+    line.style.left = tx[4] + 'px';
+    line.style.top = (tx[5] - fontSize) + 'px';
+    line.style.fontSize = fontSize + 'px';
+    line.style.fontFamily = 'sans-serif';
+    line.style.whiteSpace = 'pre';
+
+    // Split into words, keeping each word's trailing whitespace glued to it
+    // so the words lay out with the exact same spacing as the original text.
+    const parts = item.str.match(/\S+\s*|\s+/g) || [item.str];
+    parts.forEach((part) => {
+      const word = document.createElement('span');
+      word.className = 'word-span';
+      // The stylesheet makes every span inside .text-layer position:absolute
+      // (so a whole-item span could be placed precisely); that would stack
+      // these words on top of each other instead of side by side, so pin
+      // this one back to normal inline flow.
+      word.style.position = 'static';
+      word.textContent = part;
+      line.appendChild(word);
+    });
+
+    textLayer.appendChild(line);
   });
 }
 
@@ -294,16 +320,19 @@ function renderTextLayer(textContent, viewport, textLayer) {
 // the OS's own copy/select-all/web-search bar never has a reason to appear.
 let activeDrag = null; // { pageNum, spans, startIndex, currentIndex, previewEls }
 
+// The draggable units are the word-spans, not the line containers that hold
+// them — a line can contain many words, and a drag needs to be able to start
+// and end on any one of them.
 function textLayerSpans(pageNum) {
-  return Array.from(pageEls[pageNum].textLayer.children);
+  return Array.from(pageEls[pageNum].textLayer.querySelectorAll('.word-span'));
 }
 
 function spanIndexAtPoint(pageNum, clientX, clientY) {
   const { textLayer } = pageEls[pageNum];
   const el = document.elementFromPoint(clientX, clientY);
-  const span = el && el.closest ? el.closest('span') : null;
-  if (!span || span.parentElement !== textLayer) return -1;
-  return Array.from(textLayer.children).indexOf(span);
+  const span = el && el.closest ? el.closest('.word-span') : null;
+  if (!span || !textLayer.contains(span)) return -1;
+  return textLayerSpans(pageNum).indexOf(span);
 }
 
 function renderActiveDragPreview() {
@@ -512,7 +541,9 @@ function wireDrawCanvas(pageNum, drawCanvas, viewport) {
 }
 
 // Hit-tests the eraser position (ratio coords) against this page's strokes and
-// highlight rects, in pixel space, and removes anything within ERASE_RADIUS_PX.
+// highlight rects, in pixel space, and removes only the part of each stroke
+// that is actually under the eraser — the rest of that same drawing (and
+// every other drawing on the page) is left exactly as it was.
 function eraseAt(pageNum, ratioPoint) {
   const { viewport, strokes, highlights } = pageEls[pageNum];
   const px = ratioPoint.x * viewport.width;
@@ -521,12 +552,21 @@ function eraseAt(pageNum, ratioPoint) {
   let strokesChanged = false;
   const remainingStrokes = [];
   for (const stroke of strokes) {
-    if (strokeNearPoint(stroke.points, viewport, px, py, ERASE_RADIUS_PX)) {
-      strokesChanged = true;
-      fetch(`/api/annotations/${stroke.id}`, { method: 'DELETE' }).catch(() => {});
-    } else {
+    const survivingRuns = splitStrokeAroundPoint(stroke.points, viewport, px, py, ERASE_RADIUS_PX);
+    if (survivingRuns === null) {
+      // The eraser isn't anywhere near this stroke — leave it untouched.
       remainingStrokes.push(stroke);
+      continue;
     }
+    strokesChanged = true;
+    // The erased portion is gone; whatever was on either side of it survives
+    // as its own stroke (so erasing the middle of a line leaves both ends).
+    if (stroke.id) fetch(`/api/annotations/${stroke.id}`, { method: 'DELETE' }).catch(() => {});
+    survivingRuns.forEach((points) => {
+      const segment = { id: null, points, color: stroke.color, strokeWidth: stroke.strokeWidth };
+      remainingStrokes.push(segment);
+      saveStrokeSegment(pageNum, segment);
+    });
   }
   if (strokesChanged) {
     pageEls[pageNum].strokes = remainingStrokes;
@@ -547,31 +587,47 @@ function eraseAt(pageNum, ratioPoint) {
   }
 }
 
-function strokeNearPoint(points, viewport, px, py, radius) {
-  if (!points || points.length === 0) return false;
-  if (points.length === 1) {
-    const dx = points[0].x * viewport.width - px;
-    const dy = points[0].y * viewport.height - py;
-    return Math.hypot(dx, dy) <= radius;
+// Walks a stroke's sampled points and drops any that fall within `radius` of
+// the eraser position, splitting the rest into separate runs wherever points
+// were removed. Returns null when the eraser doesn't touch this stroke at
+// all (point array left completely alone). A run shorter than 2 points can't
+// be drawn as a line, so it's dropped rather than kept as a stray dot.
+function splitStrokeAroundPoint(points, viewport, px, py, radius) {
+  if (!points || points.length < 2) return null;
+  let touched = false;
+  const runs = [];
+  let current = [];
+  for (const p of points) {
+    const x = p.x * viewport.width;
+    const y = p.y * viewport.height;
+    if (Math.hypot(x - px, y - py) <= radius) {
+      touched = true;
+      if (current.length > 1) runs.push(current);
+      current = [];
+    } else {
+      current.push(p);
+    }
   }
-  for (let i = 0; i < points.length - 1; i++) {
-    const ax = points[i].x * viewport.width;
-    const ay = points[i].y * viewport.height;
-    const bx = points[i + 1].x * viewport.width;
-    const by = points[i + 1].y * viewport.height;
-    if (distToSegment(px, py, ax, ay, bx, by) <= radius) return true;
-  }
-  return false;
+  if (current.length > 1) runs.push(current);
+  return touched ? runs : null;
 }
 
-function distToSegment(px, py, ax, ay, bx, by) {
-  const abx = bx - ax, aby = by - ay;
-  const apx = px - ax, apy = py - ay;
-  const lenSq = abx * abx + aby * aby;
-  let t = lenSq === 0 ? 0 : (apx * abx + apy * aby) / lenSq;
-  t = Math.max(0, Math.min(1, t));
-  const cx = ax + abx * t, cy = ay + aby * t;
-  return Math.hypot(px - cx, py - cy);
+// Persists one surviving run as its own new annotation, then fills in the
+// local stroke record's id once it's saved so a later erase on that same
+// segment can delete it by id instead of leaving an orphaned record.
+async function saveStrokeSegment(pageNum, segment) {
+  try {
+    const res = await fetch('/api/annotations', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        bookId, page: pageNum, type: 'drawing',
+        color: segment.color, points: segment.points, strokeWidth: segment.strokeWidth
+      })
+    });
+    const annotation = await res.json();
+    segment.id = annotation._id;
+  } catch (_) {}
 }
 
 function repaintStrokes(pageNum) {
