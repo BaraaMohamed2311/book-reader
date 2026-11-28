@@ -30,6 +30,7 @@
         <button class="btn btn-icon" id="toolAi" data-tool="ai" title="Ask AI: drag over text to ask about it">🤖</button>
         <button class="btn btn-icon" id="toolNote" data-tool="note" title="Save word/quote: drag over text to save it">📝</button>
         <button class="btn btn-icon" id="toolFullscreen" title="Fullscreen">⛶</button>
+        <button class="btn btn-icon" id="downloadPdf" title="Download this book as a PDF, with your highlights and drawings baked in">⬇</button>
         <button class="btn btn-primary" id="endReading" title="Save where you stopped and go back to the library">End reading</button>
       </div>
     </div>
@@ -81,6 +82,7 @@
   <script>
     pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js';
   </script>
+  <script src="/vendor/jspdf.umd.min.js"></script>
   <script src="/js/reader.js"></script>
   <script src="/js/reader-notes.js"></script>
 </body>

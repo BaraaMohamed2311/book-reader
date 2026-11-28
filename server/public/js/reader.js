@@ -45,6 +45,7 @@ async function init() {
   wireToolbar();
   wirePageJump();
   wireAiPanel();
+  wireDownloadButton();
 
   try {
     if (book.fileType === 'pdf') {
@@ -465,7 +466,7 @@ function drawHighlight(pageNum, annotation) {
   });
 
   pageEls[pageNum].annoLayer.appendChild(group);
-  highlights.push({ id: annotation._id, rects: annotation.rects, el: group });
+  highlights.push({ id: annotation._id, rects: annotation.rects, color: annotation.color, el: group });
 }
 
 function removeHighlight(pageNum, highlight) {
@@ -875,6 +876,97 @@ function sendFollowup() {
   askAi(currentAiText || q, currentAiText ? q : null);
 }
 
+/* ---------------- Download as PDF (with highlights + drawings baked in) ---------------- */
+
+const JPEG_EXPORT_QUALITY = 0.86;
+
+function wireDownloadButton() {
+  const btn = document.getElementById('downloadPdf');
+  if (!btn) return;
+  btn.addEventListener('click', () => exportBookAsPdf(btn));
+}
+
+async function exportBookAsPdf(btn) {
+  if (!pdfDoc) {
+    if (typeof toast === 'function') toast('Only PDF books can be downloaded in this build.', true);
+    return;
+  }
+  if (!window.jspdf || !window.jspdf.jsPDF) {
+    if (typeof toast === 'function') toast('PDF export library failed to load.', true);
+    return;
+  }
+
+  const originalLabel = btn.textContent;
+  btn.disabled = true;
+  const total = pdfDoc.numPages;
+  let doc = null;
+
+  try {
+    for (let pageNum = 1; pageNum <= total; pageNum++) {
+      btn.textContent = `⬇ ${pageNum}/${total}`;
+
+      // Page size for the output PDF comes from the PDF's own unscaled page
+      // (in points, pdf.js's native unit) rather than the on-screen viewport,
+      // so the downloaded file matches the original page dimensions exactly
+      // regardless of what scale it happened to be rendered at on screen.
+      const page = await pdfDoc.getPage(pageNum);
+      const baseViewport = page.getViewport({ scale: 1 });
+      const { width: ptWidth, height: ptHeight } = baseViewport;
+      const orientation = ptWidth > ptHeight ? 'landscape' : 'portrait';
+
+      const dataUrl = composePageImage(pageNum);
+
+      if (!doc) {
+        doc = new window.jspdf.jsPDF({ unit: 'pt', format: [ptWidth, ptHeight], orientation });
+      } else {
+        doc.addPage([ptWidth, ptHeight], orientation);
+      }
+      doc.addImage(dataUrl, 'JPEG', 0, 0, ptWidth, ptHeight);
+    }
+
+    const fileName = (book && book.title ? book.title : 'book').replace(/[^\w\- ]+/g, '').trim() || 'book';
+    doc.save(`${fileName} (annotated).pdf`);
+    if (typeof toast === 'function') toast('Downloaded');
+  } catch (err) {
+    if (typeof toast === 'function') toast(err.message || 'Could not build the PDF.', true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = originalLabel;
+  }
+}
+
+// Flattens one page's base render, its highlights and its pen strokes into a
+// single opaque image, in that order — the same visual stack the reader
+// shows on screen, just baked into pixels instead of separate layers.
+function composePageImage(pageNum) {
+  const { canvas, drawCanvas, highlights } = pageEls[pageNum];
+  const out = document.createElement('canvas');
+  out.width = canvas.width;
+  out.height = canvas.height;
+  const ctx = out.getContext('2d');
+
+  // 1. The rendered page itself.
+  ctx.drawImage(canvas, 0, 0);
+
+  // 2. Highlights, drawn the same way the on-screen annotation layer does
+  // (multiply blend, partial opacity) so the result matches what was seen.
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.globalAlpha = 0.6;
+  highlights.forEach((h) => {
+    ctx.fillStyle = h.color || '#FFE066';
+    h.rects.forEach((r) => {
+      ctx.fillRect(r.x * out.width, r.y * out.height, r.w * out.width, r.h * out.height);
+    });
+  });
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+
+  // 3. Pen strokes. drawCanvas is transparent everywhere except the ink
+  // itself, so this just lays the strokes on top of what's already there.
+  ctx.drawImage(drawCanvas, 0, 0);
+
+  return out.toDataURL('image/jpeg', JPEG_EXPORT_QUALITY);
+}
 
 /* ---------------- End reading ---------------- */
 
